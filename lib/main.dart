@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
 void main() {
@@ -66,6 +67,12 @@ class AppStrings {
         _ => 'ملاحظة مختصرة',
       };
 
+  String get extractedLabel => switch (lang) {
+        'fr' => 'Texte extrait',
+        'en' => 'Extracted text',
+        _ => 'النص المستخرج',
+      };
+
   String get saveBtn => switch (lang) {
         'fr' => 'Enregistrer',
         'en' => 'Save Card',
@@ -82,6 +89,12 @@ class AppStrings {
         'fr' => 'Supprimer',
         'en' => 'Delete',
         _ => 'حذف',
+      };
+
+  String get ocrFallbackNotice => switch (lang) {
+        'fr' => 'OCR indisponible, saisissez le texte manuellement.',
+        'en' => 'OCR unavailable, enter text manually.',
+        _ => 'تعذر استخراج النص تلقائياً، يمكنك إدخاله يدوياً.',
       };
 }
 
@@ -161,7 +174,9 @@ class LocalVaultDb {
             created_at INTEGER NOT NULL
           )
         ''');
-        await db.execute('CREATE INDEX idx_cards_search ON cards(title, extracted_text, note, tag)');
+        await db.execute(
+          'CREATE INDEX idx_cards_search ON cards(title, extracted_text, note, tag)',
+        );
       },
     );
     return _db!;
@@ -172,9 +187,21 @@ class LocalVaultDb {
     return db.insert('cards', card.toMap());
   }
 
-  Future<int> deleteCard(int id) async {
+  Future<int> deleteCard(VaultCard card) async {
+    if (card.id == null) return 0;
     final db = await database;
-    return db.delete('cards', where: 'id = ?', whereArgs: [id]);
+    final deleted = await db.delete('cards', where: 'id = ?', whereArgs: [card.id]);
+    if (card.imagePath.isNotEmpty) {
+      final imgFile = File(card.imagePath);
+      if (await imgFile.exists()) {
+        try {
+          await imgFile.delete();
+        } catch (_) {
+          // تجاهل أخطاء حذف الملف المؤقت
+        }
+      }
+    }
+    return deleted;
   }
 
   Future<List<VaultCard>> searchCards(String query) async {
@@ -196,16 +223,18 @@ class LocalVaultDb {
 }
 
 // ============================================================================
-// خدمة استخراج النصوص (OCR)
+// خدمة استخراج النصوص (OCR) مع حماية من الأعطال
 // ============================================================================
 class OcrEngine {
   Future<String> extractText(File file, {required String lang}) async {
-    // ملاحظة: ML Kit يدعم اللاتينية محلياً بقوة (EN/FR). للعربية يمكن ربط محرك إضافي لاحقاً.
+    // ملاحظة: ML Kit يدعم اللاتينية محلياً بقوة (EN/FR). للعربية يُنصح بإضافة طبقة OCR مخصصة لاحقاً.
     final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
     try {
       final input = InputImage.fromFile(file);
       final result = await recognizer.processImage(input);
       return result.text.trim();
+    } catch (_) {
+      return '';
     } finally {
       await recognizer.close();
     }
@@ -283,28 +312,60 @@ class _VaultHomePageState extends State<VaultHomePage> {
 
   Future<void> _refreshCards() async {
     setState(() => _loading = true);
-    final data = await LocalVaultDb.instance.searchCards(_searchController.text);
-    if (!mounted) return;
-    setState(() {
-      _cards = data;
-      _loading = false;
-    });
+    try {
+      final data = await LocalVaultDb.instance.searchCards(_searchController.text);
+      if (!mounted) return;
+      setState(() => _cards = data);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<File> _persistImage(File tempFile) async {
+    final appDir = await getApplicationDocumentsDirectory();
+    final scansDir = Directory(p.join(appDir.path, 'snaplex_scans'));
+    if (!await scansDir.exists()) {
+      await scansDir.create(recursive: true);
+    }
+    final ext = p.extension(tempFile.path).isEmpty ? '.jpg' : p.extension(tempFile.path);
+    final targetPath = p.join(scansDir.path, 'scan_${DateTime.now().millisecondsSinceEpoch}$ext');
+    return tempFile.copy(targetPath);
   }
 
   Future<void> _scanPage() async {
-    final picked = await _picker.pickImage(
-      source: ImageSource.camera,
-      imageQuality: 85,
-    );
+    final s = AppStrings(widget.lang);
+    XFile? picked;
+    try {
+      picked = await _picker.pickImage(
+        source: ImageSource.camera,
+        imageQuality: 85,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.ocrFallbackNotice)),
+      );
+      return;
+    }
     if (picked == null) return;
 
     setState(() => _loading = true);
-    final file = File(picked.path);
-    final extracted = await _ocr.extractText(file, lang: widget.lang);
-    if (!mounted) return;
-    setState(() => _loading = false);
+    File savedFile;
+    String extracted = '';
+    try {
+      savedFile = await _persistImage(File(picked.path));
+      extracted = await _ocr.extractText(savedFile, lang: widget.lang);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
 
-    final s = AppStrings(widget.lang);
+    if (!mounted) return;
+    if (extracted.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.ocrFallbackNotice)),
+      );
+    }
+
     final defaultTitle = extracted
         .split('\n')
         .map((e) => e.trim())
@@ -313,6 +374,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
     final titleCtrl = TextEditingController(text: defaultTitle);
     final tagCtrl = TextEditingController(text: 'study');
     final noteCtrl = TextEditingController();
+    final textCtrl = TextEditingController(text: extracted);
 
     final confirmed = await showModalBottomSheet<bool>(
       context: context,
@@ -331,18 +393,36 @@ class _VaultHomePageState extends State<VaultHomePage> {
             children: [
               TextField(
                 controller: titleCtrl,
-                decoration: InputDecoration(labelText: s.titleLabel, border: const OutlineInputBorder()),
+                decoration: InputDecoration(
+                  labelText: s.titleLabel,
+                  border: const OutlineInputBorder(),
+                ),
               ),
               const SizedBox(height: 10),
               TextField(
                 controller: tagCtrl,
-                decoration: InputDecoration(labelText: s.tagLabel, border: const OutlineInputBorder()),
+                decoration: InputDecoration(
+                  labelText: s.tagLabel,
+                  border: const OutlineInputBorder(),
+                ),
               ),
               const SizedBox(height: 10),
               TextField(
                 controller: noteCtrl,
                 maxLines: 2,
-                decoration: InputDecoration(labelText: s.noteLabel, border: const OutlineInputBorder()),
+                decoration: InputDecoration(
+                  labelText: s.noteLabel,
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: textCtrl,
+                maxLines: 4,
+                decoration: InputDecoration(
+                  labelText: s.extractedLabel,
+                  border: const OutlineInputBorder(),
+                ),
               ),
               const SizedBox(height: 12),
               FilledButton.icon(
@@ -360,8 +440,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
       await LocalVaultDb.instance.insertCard(
         VaultCard(
           title: titleCtrl.text.trim().isEmpty ? defaultTitle : titleCtrl.text.trim(),
-          imagePath: file.path,
-          extractedText: extracted,
+          imagePath: savedFile.path,
+          extractedText: textCtrl.text.trim(),
           note: noteCtrl.text.trim(),
           tag: tagCtrl.text.trim().isEmpty ? 'general' : tagCtrl.text.trim(),
           lang: widget.lang,
@@ -369,7 +449,16 @@ class _VaultHomePageState extends State<VaultHomePage> {
         ),
       );
       await _refreshCards();
+    } else if (await savedFile.exists()) {
+      try {
+        await savedFile.delete();
+      } catch (_) {}
     }
+
+    titleCtrl.dispose();
+    tagCtrl.dispose();
+    noteCtrl.dispose();
+    textCtrl.dispose();
   }
 
   void _openCardDialog(VaultCard card) {
@@ -382,7 +471,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (File(card.imagePath).existsSync())
+              if (card.imagePath.isNotEmpty && File(card.imagePath).existsSync())
                 ClipRRect(
                   borderRadius: BorderRadius.circular(8),
                   child: Image.file(
@@ -396,7 +485,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
               Chip(label: Text('#${card.tag}')),
               if (card.note.isNotEmpty) ...[
                 const SizedBox(height: 8),
-                Text('${s.noteLabel}: ${card.note}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                Text(
+                  '${s.noteLabel}: ${card.note}',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
               ],
               const SizedBox(height: 8),
               Text(card.extractedText.isEmpty ? '—' : card.extractedText),
@@ -408,7 +500,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
             TextButton(
               onPressed: () async {
                 Navigator.pop(ctx);
-                await LocalVaultDb.instance.deleteCard(card.id!);
+                await LocalVaultDb.instance.deleteCard(card);
                 await _refreshCards();
               },
               child: Text(s.deleteTooltip),
